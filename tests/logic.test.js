@@ -1,0 +1,21 @@
+const a = require('node:assert'), L = require('../logic.js');
+for (const [t, c] of [['1500', 150000], ['1.500', 150000], ['1.500,50', 150050], ['1500.5', 150050], ['1,500.50', 150050], ['$ 99,9', 9990], ['1.234.567', 123456700], ['0', null], ['', null], ['abc', null], ['-5', null], ['1,2,3', null]])
+  a.strictEqual(L.parsePrice(t), c, t);
+a.strictEqual(L.money(150000), '$ 1.500'); a.strictEqual(L.money(150050), '$ 1.500,50');
+for (const c of [5, 9990, 150050, 123456700]) a.strictEqual(L.parsePrice(L.money(c)), c);
+a.strictEqual(L.normCode('036000291452'), '0036000291452'); a.strictEqual(L.normCode(' 7790895000997 '), '7790895000997');
+const ps = [{ id: '1', code: '7790895000997', name: 'Azúcar "Común"; 1 kg', price: 150050 }, { id: '2', code: '', name: 'Pan', price: 9000 }];
+a.deepStrictEqual(L.search(ps, 'azucar kg').map(p => p.id), ['1']); a.deepStrictEqual(L.search(ps, '0997').map(p => p.id), ['1']);
+a.deepStrictEqual(L.readList(L.writeList(ps)), { items: ps.map(({ id, ...p }) => p), bad: [] });
+a.deepStrictEqual(L.readList('7,79E+12;X;10\n123;Y;20\n5;Z;\n').bad, [1, 3]);
+a.deepStrictEqual(L.readList('codigo,nombre,precio\n1,Agua,"1.200,50"').items, [{ code: '1', name: 'Agua', price: 120050 }]);
+a.strictEqual(L.total([{ price: 10, qty: 3 }, { price: 33, qty: 1 }]), 63);
+const full = [{ code: '1', name: 'A', price: 500, cost: 250, stock: -2 }, { code: '', name: 'B', price: 100, cost: 0, stock: 0 }];
+a.deepStrictEqual(L.readList(L.writeList(full)).items, full);
+a.deepStrictEqual(L.readList('1;A;5;x;\n1;A;5;;1,5').bad, [1, 2]);
+a.deepStrictEqual(L.profit([{ price: 10, cost: 4, qty: 3 }, { price: 9, cost: null, qty: 2 }]), { gain: 18, noCost: 2 });
+a.strictEqual(L.money(-150050), '-$ 1.500,50');
+const m = new Map([['a', { id: 'a', stock: 5 }], ['b', { id: 'b', stock: null }]]);
+a.deepStrictEqual(L.moveStock(m, [{ pid: 'a', qty: 7 }, { pid: 'b', qty: 1 }, { pid: 'z', qty: 1 }], -1), [{ id: 'a', stock: -2 }]);
+a.strictEqual(L.periodStart('mes', new Date(2026, 11, 26, 9)), new Date(2026, 11, 1).getTime());
+console.log('ok');
