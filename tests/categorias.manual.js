@@ -1,0 +1,26 @@
+const {chromium}=require('playwright'),cp=require('child_process'),fs=require('fs');const S=require('os').tmpdir(),L=console.log,w=n=>new Promise(r=>setTimeout(r,n));
+(async()=>{const s=cp.spawn('python3',['-m','http.server','8128','-d',require('path').join(__dirname,'..')],{stdio:'ignore'});await w(600);
+const rules=async t=>L('reglas',(await fetch('http://127.0.0.1:8080/emulator/v1/projects/demo-precios:securityRules',{method:'PUT',body:JSON.stringify({rules:{files:[{name:'r',content:t}]}})})).status);
+const fix=t=>t.replace('EMAIL_DEL_DUEÑO','dueno@example.com');const nuevas=fix(fs.readFileSync(require('path').join(__dirname,'../firestore.rules'),'utf8')),viejas=fix(cp.execSync('git show 5b8f282:firestore.rules').toString());
+await fetch('http://127.0.0.1:8080/emulator/v1/projects/demo-precios/databases/(default)/documents',{method:'DELETE'});await fetch('http://127.0.0.1:9099/emulator/v1/projects/demo-precios/accounts',{method:'DELETE',headers:{authorization:'Bearer owner'}});
+await fetch('http://127.0.0.1:9099/identitytoolkit.googleapis.com/v1/accounts:signUp?key=k',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({email:'dueno@example.com',password:'secreta1'})});
+await rules(viejas);const b=await chromium.launch();try{
+const mk=async()=>{const c=await b.newContext({viewport:{width:375,height:760},serviceWorkers:'block'});const p=await c.newPage();p.setDefaultTimeout(8000);p.on('pageerror',e=>L('ERR',e.message));await c.route('**/config.js',r=>r.fulfill({contentType:'text/javascript',body:"self.FB_CONFIG={apiKey:'k',authDomain:'demo.firebaseapp.com',projectId:'demo-precios',appId:'x',emulator:true}"}));await p.goto('http://localhost:8128/#productos');await p.fill('#l-user','dueno@example.com');await p.fill('#l-pass','secreta1');await p.click('#l-go');await p.waitForSelector('#app:not([hidden])');await p.waitForSelector('#notice',{state:'hidden'});return[c,p]};
+const [c,p]=await mk();const chips=()=>p.$$eval('#cats button',l=>l.map(x=>x.textContent)),names=q=>(q??p).$$eval('#products li',l=>l.map(x=>x.innerText.split('\n')[0]));
+const add=async(n,extra)=>{await p.click('#new');await p.fill('#e-name',n);await p.fill('#e-price','100');if(extra)await extra();await p.click('#e-save');await p.waitForSelector('#editor',{state:'hidden'})};
+await w(300);await add('Agua');await add('Coca');await add('Alfajor');await w(300);L('con reglas viejas:',await p.isVisible('#cat-off'),await names(),await p.textContent('#toast-text'));
+await rules(nuevas);await p.reload();await p.waitForSelector('#products li');await w(400);L('chips',await chips(),await p.isVisible('#cat-off'));
+await p.click('#cats button:last-child');await p.fill('#c-name','Bebidas');await p.click('#c-form .solid');await w(200);L(await chips(),await p.textContent('#pe-title'));
+await p.click('#cat-add');await p.check('#k-list li:nth-child(1) input');await p.check('#k-list li:has-text("Coca") input');await p.screenshot({path:S+'/k1.png'});await p.click('#k-save');await w(300);L('Bebidas:',await names());
+await add('Jugo');await w(200);L('nuevo en la pestaña:',await names());
+await add('Palito',async()=>{await p.selectOption('#e-cat','+');await p.fill('#c-name','Helados');await p.click('#c-form .solid');await p.screenshot({path:S+'/k2.png'})});await w(300);await p.click('#cats button:has-text("Helados")');L('Helados:',await names());
+await p.click('#cats button:has-text("Bebidas")');await p.waitForTimeout(4200);await p.screenshot({path:S+'/k3.png'});
+const [c2,q]=await mk();await q.waitForSelector('#products li');await q.click('#cats button:has-text("Bebidas")');L('otro teléfono:',await names(q));
+await q.click('#cats button:last-child');await q.fill('#c-name','bebidas');await q.click('#c-form .solid');L(await q.textContent('#c-err'));await q.click('#c-cancel');
+await p.click('#cat-edit');await p.fill('#c-name','Bebidas frías');await p.click('#c-form .solid');await w(300);L('renombrada en el otro:',await q.$$eval('#cats button',l=>l.map(x=>x.textContent)));
+const [d]=await (async()=>{await p.evaluate(()=>{location.hash='cuenta'});return Promise.all([p.waitForEvent('download'),p.click('#backup')])})();const j=JSON.parse(fs.readFileSync(await d.path()));L('copia',j.categories.length,j.products.filter(x=>x.cat).length);fs.writeFileSync(S+'/k.json',JSON.stringify(j));
+await p.evaluate(()=>{location.hash='productos'});await p.click('#cat-edit');await p.click('#c-delete');await w(300);L('borrada:',await chips(),(await names()).length);
+await p.setInputFiles('#import-file',S+'/k.json');await w(700);L('recuperada:',await chips());await p.click('#cats button:has-text("frías")');L(await names());
+await p.click('#products .item');await p.fill('#e-price','250');await p.click('#e-save');await w(200);L('editar no cambia categoría:',await names());
+await c.setOffline(true);await p.evaluate(()=>1);L('desborde',await p.evaluate(()=>document.documentElement.scrollWidth));
+}finally{await b.close();s.kill()}})().catch(e=>{L(e);process.exit(1)});

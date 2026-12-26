@@ -14,9 +14,10 @@ service cloud.firestore {
         && next().role in ['owner', 'seller'] && next().active is bool;
     }
     function validProduct() {
-      return next().keys().hasOnly(['code', 'name', 'price', 'stock', 'deleted', 'lastSale', 'updated'])
+      return next().keys().hasOnly(['code', 'name', 'price', 'stock', 'deleted', 'lastSale', 'cat', 'updated'])
         && next().code is string && next().code.size() <= 100 && next().name is string && next().name.size() <= 300
-        && next().price is int && next().price >= 0 && (next().stock == null || next().stock is int) && next().deleted is bool;
+        && next().price is int && next().price >= 0 && (next().stock == null || next().stock is int) && next().deleted is bool
+        && (!('cat' in next()) || next().cat is string);
     }
 
     match /users/{uid} {
@@ -36,6 +37,12 @@ service cloud.firestore {
         && next().stock < resource.data.stock
         && !exists(/databases/$(db)/documents/sales/$(next().lastSale))
         && getAfter(/databases/$(db)/documents/sales/$(next().lastSale)).data.by == request.auth.uid));
+    }
+
+    match /categories/{id} {
+      allow read: if member();
+      allow create, update: if stamped() && owner() && next().keys().hasOnly(['name', 'deleted', 'updated'])
+        && next().name is string && next().name.size() > 0 && next().name.size() <= 40 && next().deleted is bool;
     }
 
     match /sales/{id} {

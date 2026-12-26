@@ -12,10 +12,14 @@ let products = new Map(), sales = new Map(), cart = read('cart', []), ready = fa
 const raw = Cloud.raw, isOwner = () => me?.role === 'owner';
 const saveCart = () => save('cart', cart);
 
+const byName = (x, y) => x.name.localeCompare(y.name, 'es');
+// Categorías vigentes por id. Si se borra una, sus productos quedan sin categoría.
+let cats = new Map(), catsOff = false, cat = null; // cat: null = todos, '' = sin categoría
+const catOf = p => cats.has(p.cat) ? p.cat : '';
 const byCode = code => code ? [...products.values()].find(p => p.code === code) : undefined;
 const notice = t => { $('notice').textContent = t; $('notice').hidden = !t; };
 
-const asProduct = (id, v) => ({ id, code: String(v.code ?? ''), name: String(v.name ?? ''), price: Math.round(Number(v.price)) || 0,
+const asProduct = (id, v) => ({ id, code: String(v.code ?? ''), name: String(v.name ?? ''), cat: String(v.cat ?? ''), price: Math.round(Number(v.price)) || 0,
   cost: v.cost == null ? null : Math.round(Number(v.cost)) || 0, stock: v.stock == null ? null : Math.trunc(Number(v.stock)) || 0 });
 const asSale = (id, v) => ({ id, at: Math.trunc(Number(v.at)) || 0, by: String(v.by ?? ''), byName: String(v.byName ?? ''), items: (Array.isArray(v.items) ? v.items : []).map(l => ({
   pid: String(l.pid ?? ''), name: String(l.name ?? ''), price: Number(l.price) || 0, cost: l.cost == null ? null : Number(l.cost) || 0, qty: Number(l.qty) || 0 })) });
@@ -34,6 +38,10 @@ function buildSales() {
     sales.set(id, s);
   }
 }
+function buildCats() {
+  cats = new Map([...raw.categories].filter(([, v]) => !v.deleted).map(([id, v]) => [id, { id, name: String(v.name ?? '') }]).sort((x, y) => byName(x[1], y[1])));
+  if (cat && !cats.has(cat)) cat = null;
+}
 let dirty = null;
 function changed(store) {
   if (!dirty) { dirty = new Set(); setTimeout(refresh); }
@@ -42,6 +50,7 @@ function changed(store) {
 function refresh() {
   const d = dirty; dirty = null;
   if (!d) return;
+  if (d.has('categories')) buildCats();
   if (d.has('products') || d.has('costs')) buildProducts();
   if (d.has('sales') || d.has('costs') || d.has('saleCosts')) buildSales();
   if (ready) syncCart();
@@ -52,10 +61,11 @@ function refresh() {
 // stock: número o null para fijarlo, Cloud.increment(n) para sumar, undefined para no tocarlo.
 function productOps(p, old, stock) {
   const ops = [];
-  if (!old) ops.push({ store: 'products', id: p.id, mode: 'set', data: { code: p.code, name: p.name, price: p.price, stock: stock ?? null, deleted: false } });
+  if (!old) ops.push({ store: 'products', id: p.id, mode: 'set', data: { code: p.code, name: p.name, price: p.price, stock: stock ?? null, deleted: false, ...(p.cat && { cat: p.cat }) } });
   else {
     const data = {};
     for (const k of ['code', 'name', 'price']) if (p[k] !== old[k]) data[k] = p[k];
+    if (p.cat !== undefined && p.cat !== old.cat) data.cat = p.cat;
     if (stock !== undefined) data.stock = stock;
     if (Object.keys(data).length) ops.push({ store: 'products', id: p.id, mode: 'update', data });
   }
@@ -161,12 +171,14 @@ function createFromSearch() {
 }
 function renderProducts() {
   const q = $('prod-q').value.trim();
-  const list = (q ? search([...products.values()], q) : [...products.values()]).sort((a, b) => a.name.localeCompare(b.name, 'es'));
+  renderCats();
+  const inCat = [...products.values()].filter(p => cat === null || catOf(p) === cat);
+  const list = (q ? search(inCat, q) : inCat).sort(byName);
   $('products').replaceChildren(...list.slice(0, shown).map(p => el('li', {}, productItem(p, () => isOwner() ? openEditor({ product: p }) : showProduct(p)))));
   $('more').hidden = list.length <= shown;
   $('products-empty').hidden = list.length > 0 || !ready;
-  $('pe-title').textContent = q ? 'No hay resultados' : 'Todavía no hay productos';
-  $('pe-text').textContent = q ? 'Probá con otra palabra o con el código.' : isOwner() ? 'Escaneá un código para cargarlo, tocá Nuevo o importá una lista.' : 'Un dueño tiene que cargarlos.';
+  $('pe-title').textContent = q ? 'No hay resultados' : cat !== null ? 'No hay productos en esta categoría' : 'Todavía no hay productos';
+  $('pe-text').textContent = q ? (cat !== null ? 'Probá con otra palabra o buscá en Todos.' : 'Probá con otra palabra o con el código.') : cat ? (isOwner() ? 'Tocá Agregar productos para elegirlos de la lista.' : '') : cat === '' ? '' : isOwner() ? 'Escaneá un código para cargarlo, tocá Nuevo o importá una lista.' : 'Un dueño tiene que cargarlos.';
   $('export').disabled = !products.size;
 }
 
@@ -209,6 +221,87 @@ $('d-void').onclick = () => {
   if (!sales.has(v.id)) return toast('Esa venta ya estaba anulada');
   send(voidOps(v, true));
   toast('Venta anulada. Los productos volvieron al stock.', () => send(voidOps(v, false)));
+};
+
+// ---------- Categorías ----------
+function renderCats() {
+  const chip = (id, text) => el('button', { textContent: text, ariaPressed: String(cat === id), onclick: () => { cat = id; shown = 100; renderProducts(); } });
+  if (cat === '' && ![...products.values()].some(p => !catOf(p))) cat = null;
+  const loose = cats.size && [...products.values()].some(p => !catOf(p));
+  $('cats').replaceChildren(...(cats.size ? [chip(null, 'Todos')] : []), ...[...cats.values()].map(c => chip(c.id, c.name)), ...(loose ? [chip('', 'Sin categoría')] : []),
+    ...(isOwner() && !catsOff ? [el('button', { textContent: '+ Categoría', onclick: () => openCat() })] : []));
+  $('cats').hidden = !$('cats').children.length;
+  $('cat-tools').hidden = !cat; $('cat-off').hidden = !catsOff;
+}
+let catEditing = null; // { id, after }
+function openCat(c, after) {
+  if (!ready) return toast('Los productos todavía no cargaron');
+  catEditing = { id: c?.id, after };
+  $('c-title').textContent = c ? 'Editar categoría' : 'Nueva categoría';
+  $('c-name').value = c?.name ?? ''; $('c-err').textContent = ''; $('c-delete').hidden = !c;
+  $('cat-dialog').showModal(); $('c-name').focus();
+}
+$('c-form').onsubmit = e => {
+  e.preventDefault();
+  const name = $('c-name').value.trim().replace(/\s+/g, ' '), { id: old, after } = catEditing;
+  if (!name) { $('c-err').textContent = 'Falta el nombre'; return; }
+  if ([...cats.values()].some(c => c.id !== old && fold(c.name) === fold(name))) { $('c-err').textContent = 'Ya hay una categoría con ese nombre'; return; }
+  const id = old ?? 'c' + newId().slice(1);
+  send([{ store: 'categories', id, mode: 'set', data: { name, deleted: false } }]);
+  raw.categories.set(id, { name, deleted: false }); buildCats();
+  $('cat-dialog').close();
+  if (after) return after(id);
+  cat = id; shown = 100; renderProducts();
+  $('cats').querySelector('[aria-pressed=true]')?.scrollIntoView({ inline: 'center', block: 'nearest' });
+};
+$('c-cancel').onclick = () => $('cat-dialog').close();
+$('c-delete').onclick = () => {
+  const c = cats.get(catEditing.id); $('cat-dialog').close(); if (!c) return;
+  const mark = deleted => send([{ store: 'categories', id: c.id, mode: 'update', data: { deleted } }]);
+  mark(true); toast(`Se borró ${c.name}. Los productos siguen cargados.`, () => mark(false));
+};
+$('cat-edit').onclick = () => openCat(cats.get(cat));
+
+let picked = null; // { id, on: ids elegidos, was: ids que ya estaban }
+$('cat-add').onclick = () => {
+  const was = new Set([...products.values()].filter(p => catOf(p) === cat).map(p => p.id));
+  picked = { id: cat, was, on: new Set(was) };
+  $('k-title').textContent = 'Productos en ' + cats.get(cat).name; $('k-q').value = '';
+  renderPicker(); $('picker').showModal(); $('k-list').scrollTop = 0; $('k-title').focus?.();
+};
+function renderPicker() {
+  const q = $('k-q').value.trim(), all = [...products.values()], list = (q ? search(all, q) : all).sort(byName);
+  // Primero los que no tienen categoría, que son los que suelen faltar.
+  const rank = p => catOf(p) === '' ? 0 : 1;
+  list.sort((x, y) => rank(x) - rank(y));
+  $('k-list').replaceChildren(...list.slice(0, 200).map(p => {
+    const box = el('input', { type: 'checkbox', checked: picked.on.has(p.id), onchange: () => { box.checked ? picked.on.add(p.id) : picked.on.delete(p.id); count(); } });
+    return el('li', {}, el('label', {}, box, el('span', {}, p.name, el('small', { textContent: cats.get(catOf(p))?.name ?? 'Sin categoría' }))));
+  }), ...(list.length > 200 ? [el('li', {}, el('p', { textContent: 'Buscá por nombre para ver el resto.' }))] : []));
+  count();
+}
+const count = () => { $('k-save').textContent = `Guardar (${picked.on.size})`; };
+$('k-q').oninput = renderPicker;
+$('k-cancel').onclick = () => $('picker').close();
+$('k-save').onclick = () => {
+  const { id, was, on } = picked, ops = [];
+  for (const p of products.values()) {
+    if (on.has(p.id) === was.has(p.id)) continue;
+    ops.push({ store: 'products', id: p.id, mode: 'update', data: { cat: on.has(p.id) ? id : '' } });
+  }
+  $('picker').close(); send(ops);
+  if (ops.length) toast(ops.length === 1 ? 'Se cambió 1 producto' : `Se cambiaron ${ops.length} productos`);
+};
+
+function fillCats(value) {
+  $('e-cat').replaceChildren(new Option('Sin categoría', ''), ...[...cats.values()].map(c => new Option(c.name, c.id)), new Option('Nueva categoría…', '+'));
+  $('e-cat').value = cats.has(value) ? value : ''; $('e-cat').dataset.prev = $('e-cat').value;
+  $('e-cat-row').hidden = catsOff;
+}
+$('e-cat').onchange = () => {
+  if ($('e-cat').value !== '+') { $('e-cat').dataset.prev = $('e-cat').value; return; }
+  $('e-cat').value = $('e-cat').dataset.prev;
+  openCat(null, fillCats);
 };
 
 function render() { renderSale(); renderProducts(); renderSales(); }
@@ -268,6 +361,7 @@ function openEditor({ product, code = '', name = '', after }) {
   $('e-title').textContent = product ? 'Editar producto' : 'Nuevo producto';
   $('e-code').value = product?.code ?? code;
   $('e-name').value = product?.name ?? name;
+  fillCats(product ? product.cat : cat && view() === 'productos' ? cat : '');
   $('e-price').value = product ? money(product.price).slice(2) : '';
   $('e-cost').value = product?.cost != null ? money(product.cost).slice(2) : '';
   $('e-stock').value = product?.stock ?? ''; $('e-in').value = '';
@@ -301,7 +395,7 @@ $('e-form').onsubmit = e => {
   // Si no se tocó el stock no se manda, y lo que entró se suma: así no se pisa una venta hecha recién en otro teléfono.
   const same = old && stock === old.stock;
   const change = !old ? (entered ? (stock ?? 0) + entered : stock) : same ? (entered ? Cloud.increment(entered) : undefined) : (stock ?? 0) + (entered ?? 0);
-  const p = { id: id ?? newId(), code, name, price, cost, stock: entered ? (stock ?? 0) + entered : stock };
+  const p = { id: id ?? newId(), code, name, cat: $('e-cat').value === catOf(old ?? {}) ? old?.cat ?? '' : $('e-cat').value, price, cost, stock: entered ? (stock ?? 0) + entered : stock };
   send(productOps(p, old, old && !same && stock === null && !entered ? null : change));
   products.set(p.id, p);
   $('editor').close(); syncCart(); render();
@@ -341,13 +435,19 @@ async function upload(ops, verb) {
 }
 // Carga una copia: { products, sales }. Si ya hay un producto con el mismo código, se actualiza ese y las ventas apuntan a él.
 async function restore(d) {
-  const ids = new Map(), ops = [], okId = id => /^[\w-]{1,60}$/.test(id);
+  const ids = new Map(), catIds = new Map(), ops = [], okId = id => /^[\w-]{1,60}$/.test(id);
   let np = 0, ns = 0;
+  if (!catsOff) for (const r of d.categories ?? []) {
+    const name = String(r?.name ?? '').slice(0, 40); if (!r || !okId(r.id) || !name) continue;
+    const same = [...cats.values()].find(c => fold(c.name) === fold(name));
+    catIds.set(r.id, same?.id ?? r.id);
+    if (!same) ops.push({ store: 'categories', id: r.id, mode: 'set', data: { name, deleted: false } });
+  }
   for (const r of d.products) {
     if (!r || !okId(r.id)) continue;
     const p = asProduct(r.id, r); p.id = byCode(p.code)?.id ?? r.id;
     ids.set(r.id, p.id); np++;
-    ops.push({ store: 'products', id: p.id, mode: 'set', data: { code: p.code, name: p.name, price: p.price, stock: p.stock, deleted: false } });
+    ops.push({ store: 'products', id: p.id, mode: 'set', data: { code: p.code, name: p.name, price: p.price, stock: p.stock, deleted: false, ...(catIds.has(p.cat) && { cat: catIds.get(p.cat) }) } });
     if (p.cost !== (raw.costs.get(p.id)?.cost ?? null)) ops.push({ store: 'costs', id: p.id, mode: 'merge', data: { cost: p.cost, hist: Cloud.append({ at: Date.now(), cost: p.cost }) } });
   }
   for (const r of d.sales) {
@@ -404,7 +504,7 @@ async function saveFile(name, ext, type, text) {
 }
 $('export').onclick = () => saveFile('productos', 'csv', 'text/csv', writeList([...products.values()]));
 $('backup').onclick = () => ready ? saveFile('copia-precios', 'json', 'application/json',
-  JSON.stringify({ app: 'precios', version: 1, products: [...products.values()], sales: [...sales.values()] })) : toast('Los datos todavía no cargaron');
+  JSON.stringify({ app: 'precios', version: 2, categories: [...cats.values()], products: [...products.values()], sales: [...sales.values()] })) : toast('Los datos todavía no cargaron');
 
 // ---------- Escáner ----------
 const FORMATS = ['EAN13', 'EAN8', 'UPCA', 'UPCE', 'Code128', 'Code39'];
@@ -613,10 +713,11 @@ Cloud.start({
   },
   ready() {
     ready = true;
-    dirty ??= new Set(); ['products', 'costs', 'sales', 'saleCosts'].forEach(x => dirty.add(x));
+    dirty ??= new Set(); ['products', 'categories', 'costs', 'sales', 'saleCosts'].forEach(x => dirty.add(x));
     refresh(); online(); offerOld();
   },
   change: changed,
+  noCategories() { catsOff = true; renderProducts(); },
   team: renderTeam,
   error(e) { notice(e?.code === 'permission-denied' ? 'La base rechazó el acceso. Avisale a un dueño.' : 'Se cortó la conexión con la base. Cerrá y volvé a abrir la app.'); }
 });

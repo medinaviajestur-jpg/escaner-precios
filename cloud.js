@@ -3,9 +3,9 @@
 // los cambios posteriores a la última sincronización, para no volver a descargar todo cada vez.
 // Nada se borra de la base: los productos se marcan "deleted" y las ventas "voided", así el cambio llega a todos.
 {
-const STORES = { owner: ['products', 'costs', 'sales', 'saleCosts'], seller: ['products'] };
+const STORES = { owner: ['products', 'categories', 'costs', 'sales', 'saleCosts'], seller: ['products', 'categories'] };
 const OVERLAP = 10 * 60 * 1000, LOGIN_DOMAIN = '@usuarios.' + FB_CONFIG.authDomain;
-const raw = { products: new Map(), costs: new Map(), sales: new Map(), saleCosts: new Map() };
+const raw = { products: new Map(), categories: new Map(), costs: new Map(), sales: new Map(), saleCosts: new Map() };
 let app, auth, db, me = null, on = {}, stops = [];
 
 function connect(name, persistence) {
@@ -21,12 +21,14 @@ const cursorKey = s => 'cursor-' + s;
 async function sync(store) {
   const col = FB.collection(db, store), map = raw[store];
   const cached = await FB.getDocsFromCache(col).catch(() => null);
+  const known = localStorage.getItem(cursorKey(store)) !== null;
   let cursor = Number(localStorage.getItem(cursorKey(store))) || 0;
   cached?.forEach(d => map.set(d.id, plain(d)));
   if (!map.size) cursor = 0;
   let done;
   const ready = new Promise(r => { done = r; });
-  if (cursor) done();
+  // Ya se sincronizó alguna vez: se puede empezar sin señal, aunque la lista esté vacía.
+  if (known) done();
   const q = FB.query(col, FB.where('updated', '>', FB.Timestamp.fromMillis(Math.max(0, cursor - OVERLAP))));
   stops.push(FB.onSnapshot(q, { includeMetadataChanges: true }, async snap => {
     for (const c of snap.docChanges()) {
@@ -37,11 +39,14 @@ async function sync(store) {
     }
     if (!snap.metadata.fromCache) {
       snap.forEach(d => { if (!d.metadata.hasPendingWrites) cursor = Math.max(cursor, d.get('updated')?.toMillis() ?? 0); });
-      if (cursor) localStorage.setItem(cursorKey(store), cursor);
+      localStorage.setItem(cursorKey(store), cursor);
       done();
     }
     on.change(store);
-  }, e => on.error(e)));
+  }, e => {
+    // Las categorías llegaron después: si todavía no se publicaron las reglas nuevas, el resto sigue andando.
+    if (store === 'categories') { done(); on.noCategories(); } else on.error(e);
+  }));
   return ready;
 }
 
