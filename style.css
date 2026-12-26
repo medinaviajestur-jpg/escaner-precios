@@ -95,3 +95,19 @@ dialog::backdrop{background:#000a}
 #d-items{list-style:none}#d-items li{display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid var(--rule)}
 #d-items b{white-space:nowrap}#d-sum{padding:12px 0;font-weight:700}
 body:has(#finish-bar:not([hidden])) #toast{bottom:calc(164px + env(safe-area-inset-bottom,0px))}
+.seller .owner{display:none!important}
+#login{height:100%;max-width:480px;margin:auto;padding:0}
+#login .tag h1{font-size:40px;font-weight:700;padding:24px 0}
+form h2,#view-account h2{font:700 30px/1.05 BC,sans-serif}
+#l-form,#u-form{display:grid;gap:14px;padding:24px 16px}
+#l-form label,#u-form label{display:grid;gap:4px;font-weight:700}
+#l-form input,#u-form input{font-weight:500}
+#l-form .solid,#u-form .solid{height:54px}
+#l-err,#u-err{color:var(--red);font-weight:700}#l-err:empty,#u-err:empty{display:none}
+#a-me{padding:4px 16px 20px;color:var(--soft)}#view-account section>h2{padding:0 16px}
+#team li{min-height:64px;justify-content:space-between}#team small{display:block;color:var(--soft);font-size:14px;overflow-wrap:anywhere}
+#u-role{display:flex;gap:8px}#u-role button{border:2px solid var(--rule)}#u-role [aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+#u-hint{color:var(--soft);font-size:14px}
+#migrate{padding:12px 16px;background:var(--field);display:flex;flex-wrap:wrap;gap:8px 16px}#migrate p{width:100%}
+#g-title{white-space:nowrap}
+button:disabled{opacity:.5}

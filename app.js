@@ -1,104 +1,75 @@
 {
-const { money, parsePrice, normCode, fold, search, readList, writeList, total, units, profit, periodStart, moveStock, parseStock } = Logic;
+const { money, parsePrice, normCode, fold, search, readList, writeList, total, units, profit, periodStart, costAt, parseStock } = Logic;
 const $ = id => document.getElementById(id);
 const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; };
 const newId = () => 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
 
 // ---------- Datos ----------
-// Productos y ventas: base del artefacto si la página corre dentro de Claude, si no IndexedDB en el teléfono.
-// La venta en curso siempre queda en localStorage.
+// Productos y ventas viven en la base compartida (cloud.js). La venta en curso queda en cada teléfono.
 const read = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
 const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch { return false; } };
-let products = new Map(), sales = new Map(), cart = read('cart', []), ready = false, db = null, idb = null;
-const maps = () => ({ products, sales });
+let products = new Map(), sales = new Map(), cart = read('cart', []), ready = false, me = null;
+const raw = Cloud.raw, isOwner = () => me?.role === 'owner';
 const saveCart = () => save('cart', cart);
 
 const byCode = code => code ? [...products.values()].find(p => p.code === code) : undefined;
 const notice = t => { $('notice').textContent = t; $('notice').hidden = !t; };
 
-const asProduct = (id, v) => ({ id, code: String(v.code ?? ''), name: String(v.name ?? ''), price: Number(v.price) || 0,
-  cost: v.cost == null ? null : Number(v.cost) || 0, stock: v.stock == null ? null : Math.trunc(Number(v.stock)) || 0 });
-const asSale = (id, v) => ({ id, at: Number(v.at) || 0, items: (Array.isArray(v.items) ? v.items : []).map(l => ({
+const asProduct = (id, v) => ({ id, code: String(v.code ?? ''), name: String(v.name ?? ''), price: Math.round(Number(v.price)) || 0,
+  cost: v.cost == null ? null : Math.round(Number(v.cost)) || 0, stock: v.stock == null ? null : Math.trunc(Number(v.stock)) || 0 });
+const asSale = (id, v) => ({ id, at: Math.trunc(Number(v.at)) || 0, by: String(v.by ?? ''), byName: String(v.byName ?? ''), items: (Array.isArray(v.items) ? v.items : []).map(l => ({
   pid: String(l.pid ?? ''), name: String(l.name ?? ''), price: Number(l.price) || 0, cost: l.cost == null ? null : Number(l.cost) || 0, qty: Number(l.qty) || 0 })) });
-const put = (store, v) => ({ store, id: v.id, v }), del = (store, id) => ({ store, id, v: null });
-const apply = o => o.v ? maps()[o.store].set(o.id, o.v) : maps()[o.store].delete(o.id);
 
-function openIdb() {
-  return new Promise((ok, no) => {
-    const r = indexedDB.open('precios', 1);
-    r.onupgradeneeded = () => { for (const n of ['products', 'sales']) r.result.createObjectStore(n, { keyPath: 'id' }); };
-    r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error);
-  });
+function buildProducts() {
+  products = new Map();
+  for (const [id, v] of raw.products) if (!v.deleted) products.set(id, asProduct(id, { ...v, cost: raw.costs.get(id)?.cost }));
 }
-const idbAll = n => new Promise((ok, no) => { const r = idb.transaction(n).objectStore(n).getAll(); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
-
-async function sendDoc(o) {
-  const ref = db.doc(o.store + '/' + o.id);
-  for (let n = 0; ; n++) {
-    try {
-      if (o.v) { const { id, ...body } = o.v; await ref.set(body); } else await ref.delete();
-      return apply(o);
-    } catch (e) {
-      if (n > 3 || !['unavailable', 'resource_exhausted'].includes(e.code)) throw e;
-      await new Promise(r => setTimeout(r, 800 * 2 ** n + Math.random() * 400));
-    }
+// El vendedor no conoce los costos: la ganancia se calcula acá, con el costo que regía al momento de cada venta.
+function buildSales() {
+  sales = new Map();
+  for (const [id, v] of raw.sales) {
+    if (v.voided) continue;
+    const s = asSale(id, v), fixed = raw.saleCosts.get(id)?.costs;
+    s.items.forEach((l, i) => { l.cost = fixed ? fixed[i] ?? null : costAt(raw.costs.get(l.pid)?.hist, s.at); });
+    sales.set(id, s);
   }
 }
-// En el teléfono se guarda todo o nada. En línea va primero la operación 0: si falla no se hace el resto;
-// si falla alguna posterior, se devuelve en la lista para avisar.
-async function commit(ops, onStep) {
-  if (!db) {
-    await new Promise((ok, no) => {
-      const t = idb.transaction(['products', 'sales'], 'readwrite');
-      t.oncomplete = ok; t.onabort = t.onerror = () => no(t.error);
-      for (const o of ops) o.v ? t.objectStore(o.store).put(o.v) : t.objectStore(o.store).delete(o.id);
-    });
-    ops.forEach(apply);
-    return [];
-  }
-  const failed = [];
-  await sendDoc(ops[0]);
-  for (let i = 1; i < ops.length; i += 5) {
-    await Promise.all(ops.slice(i, i + 5).map(o => sendDoc(o).catch(() => failed.push(o))));
-    onStep?.(Math.min(i + 5, ops.length));
-  }
-  return failed;
+let dirty = null;
+function changed(store) {
+  if (!dirty) { dirty = new Set(); setTimeout(refresh); }
+  dirty.add(store);
+}
+function refresh() {
+  const d = dirty; dirty = null;
+  if (!d) return;
+  if (d.has('products') || d.has('costs')) buildProducts();
+  if (d.has('sales') || d.has('costs') || d.has('saleCosts')) buildSales();
+  if (ready) syncCart();
+  render();
 }
 
-async function loadData() {
-  if (window.claude?.use) {
-    notice('Cargando productos…');
-    db = await window.claude.use('db').catch(() => null);
+// Operaciones para guardar un producto. Si ya existía sólo se mandan los campos que cambiaron, así dos teléfonos no se pisan.
+// stock: número o null para fijarlo, Cloud.increment(n) para sumar, undefined para no tocarlo.
+function productOps(p, old, stock) {
+  const ops = [];
+  if (!old) ops.push({ store: 'products', id: p.id, mode: 'set', data: { code: p.code, name: p.name, price: p.price, stock: stock ?? null, deleted: false } });
+  else {
+    const data = {};
+    for (const k of ['code', 'name', 'price']) if (p[k] !== old[k]) data[k] = p[k];
+    if (stock !== undefined) data.stock = stock;
+    if (Object.keys(data).length) ops.push({ store: 'products', id: p.id, mode: 'update', data });
   }
-  if (!db) {
-    try {
-      idb = await openIdb();
-      products = new Map((await idbAll('products')).map(p => [p.id, asProduct(p.id, p)]));
-      sales = new Map((await idbAll('sales')).map(v => [v.id, asSale(v.id, v)]));
-      // La primera versión guardaba los productos en localStorage.
-      const old = read('products', []);
-      if (old.length && !products.size) await commit(old.map(p => put('products', asProduct(p.id, p))));
-      if (old.length) localStorage.removeItem('products');
-    } catch { return notice('Este navegador no deja guardar datos. Si estás en modo privado, abrí la app en modo normal.'); }
-    ready = true;
-    const ios = /iPhone|iPad/.test(navigator.userAgent), installed = navigator.standalone || matchMedia('(display-mode: standalone)').matches;
-    notice(window.claude?.use ? 'Los datos se guardan sólo en este navegador.'
-      : ios && !installed ? 'Instalala antes de cargar productos: en Safari tocá Compartir y después Agregar a inicio.' : '');
-    navigator.storage?.persist?.().catch(() => {});
-    syncCart(); return render();
-  }
-  const slow = setTimeout(() => notice('No se pudieron cargar los datos todavía. Revisá la conexión.'), 10000);
-  const lost = () => { clearTimeout(slow); ready = false; notice('Se cortó la conexión con los datos. Volvé a abrir la app.'); };
-  const got = { products: false, sales: false };
-  const listen = (store, as) => db.collection(store).onSnapshot(snap => {
-    const m = new Map(snap.docs.map(d => [d.id, as(d.id, d.data())]));
-    if (store === 'products') products = m; else sales = m;
-    if (!snap.metadata.fromCache) got[store] = true;
-    if (!ready && got.products && got.sales) { ready = true; clearTimeout(slow); notice(''); }
-    syncCart(); render();
-  }, lost);
-  listen('products', asProduct); listen('sales', asSale);
+  if ((p.cost ?? null) !== (old?.cost ?? null)) ops.push({ store: 'costs', id: p.id, mode: 'merge', data: { cost: p.cost, hist: Cloud.append({ at: Date.now(), cost: p.cost }) } });
+  return ops;
 }
+function stockOps(lines, sign, extra = {}) {
+  const move = new Map();
+  for (const l of lines) if (products.get(l.pid)?.stock != null) move.set(l.pid, (move.get(l.pid) ?? 0) + sign * l.qty);
+  return [...move].map(([id, n]) => ({ store: 'products', id, mode: 'update', data: { stock: Cloud.increment(n), ...extra } }));
+}
+const voidOps = (sale, voided) => [{ store: 'sales', id: sale.id, mode: 'update', data: { voided } }, ...stockOps(sale.items, voided ? 1 : -1)];
+// No se espera la respuesta: sin señal queda guardado en el teléfono y se manda después.
+const send = ops => { if (ops.length) Cloud.write(ops).catch(() => toast('La base rechazó un cambio y no se guardó. Revisá el producto o la venta.')); };
 
 // ---------- Venta ----------
 function syncCart() {
@@ -120,31 +91,28 @@ function setQty(line, qty) {
   saveCart(); renderSale();
 }
 
-// Suma o resta stock según el valor actual, así un cambio hecho en el medio no se pisa.
-const stockOps = (lines, sign) => moveStock(products, lines, sign).map(p => put('products', p));
-let busy = false;
-async function run(task) {
-  if (busy) return;
-  busy = true;
-  try { await task(); } catch { toast('No se pudo guardar. Probá de nuevo.'); }
-  busy = false; syncCart(); render();
-}
-const warnStock = failed => failed.length > 0 && !toast('No se pudo actualizar el stock de: ' + failed.map(o => o.v.name).join(', ') + '. Corregilo en Productos.');
-
-$('finish').onclick = () => run(async () => {
+let confirmTimer;
+function resetFinish() { clearTimeout(confirmTimer); $('finish').textContent = 'Finalizar venta'; delete $('finish').dataset.sure; }
+$('finish').onclick = () => {
   if (!cart.length || !ready) return;
-  const lines = cart.map(({ pid, name, price, cost, qty }) => ({ pid, name, price, cost: cost ?? null, qty }));
-  const sale = { id: 'v' + newId().slice(1), at: Date.now(), items: lines };
-  const failed = await commit([put('sales', sale), ...stockOps(lines, -1)]);
-  cart = []; saveCart();
-  const short = lines.map(l => products.get(l.pid)).filter(p => p && p.stock != null && p.stock < 0).map(p => p.name);
-  if (warnStock(failed)) return;
-  toast(`Venta finalizada: ${money(total(lines))}` + (short.length ? `. Vendiste más que el stock de ${short.join(', ')}` : ''), () => run(async () => {
-    await commit([del('sales', sale.id), ...stockOps(lines, 1)]);
+  // El vendedor no puede anular, así que confirma antes. El dueño puede deshacer después.
+  if (!isOwner() && !$('finish').dataset.sure) {
+    $('finish').dataset.sure = '1'; $('finish').textContent = 'Tocá otra vez para confirmar ' + money(total(cart));
+    confirmTimer = setTimeout(resetFinish, 4000); return;
+  }
+  resetFinish();
+  const before = cart, id = 'v' + newId().slice(1);
+  const sale = { id, at: Date.now(), by: me.uid, byName: me.name, items: cart.map(({ pid, name, price, qty }) => ({ pid, name, price, qty })) };
+  const short = cart.filter(l => products.get(l.pid)?.stock != null && l.qty > products.get(l.pid).stock).map(l => l.name);
+  const { id: _, ...data } = sale;
+  send([{ store: 'sales', id, mode: 'set', data: { ...data, voided: false } }, ...stockOps(sale.items, -1, { lastSale: id })]);
+  cart = []; saveCart(); renderSale();
+  toast(`Venta finalizada: ${money(total(sale.items))}` + (short.length ? `. Vendiste más que el stock de ${short.join(', ')}` : ''), isOwner() ? () => {
+    send(voidOps(sale, true));
     // Si ya empezó otra venta, no se pisa: la anulada sólo devuelve el stock.
-    if (!cart.length) cart = lines;
-  }));
-});
+    if (!cart.length) { cart = before; syncCart(); renderSale(); }
+  } : undefined);
+};
 
 // ---------- Pantallas ----------
 let shown = 100;
@@ -154,7 +122,7 @@ const itemButton = (name, sub, price, onclick, low = false) =>
 const productSub = p => (p.code || 'Sin código') + (p.stock == null ? '' : p.stock > 0 ? ` · Stock ${p.stock}` : p.stock ? ` · Stock ${p.stock}, revisalo` : ' · Sin stock');
 const productItem = (p, onclick) => itemButton(p.name, productSub(p), p.price, onclick, p.stock != null && p.stock <= 0);
 function lineSub(l) {
-  const stock = products.get(l.pid)?.stock, base = l.qty > 1 ? `${l.qty} × ${money(l.price)}` : 'Tocá para editar';
+  const stock = products.get(l.pid)?.stock, base = l.qty > 1 ? `${l.qty} × ${money(l.price)}` : isOwner() ? 'Tocá para editar' : l.pid && stock != null ? `Stock: ${stock}` : '';
   return stock != null && l.qty > stock ? [`Stock: ${stock}` + (l.qty > 1 ? ` · ${base}` : ''), true] : [base, false];
 }
 function fit(out, text) {
@@ -163,13 +131,14 @@ function fit(out, text) {
 }
 
 function renderSale() {
+  resetFinish();
   const t = total(cart), n = units(cart);
   $('s-total').textContent = money(t); fit($('total'), money(t));
   $('count').textContent = n === 0 ? 'Sin productos' : n === 1 ? '1 producto' : n + ' productos';
   $('clear').hidden = !n; $('finish-bar').hidden = !n || view() !== 'venta';
   $('cart').replaceChildren(...cart.map(l => el('li', {},
     itemButton(l.name, lineSub(l)[0], l.price * l.qty,
-      () => products.has(l.pid) ? openEditor({ product: products.get(l.pid) }) : toast('Ese producto ya no está cargado'), lineSub(l)[1]),
+      () => !isOwner() ? showProduct(l) : products.has(l.pid) ? openEditor({ product: products.get(l.pid) }) : toast('Ese producto ya no está cargado'), lineSub(l)[1]),
     el('div', { className: 'qty' },
       el('button', { textContent: '−', ariaLabel: `Quitar uno de ${l.name}`, onclick: () => setQty(l, l.qty - 1) }),
       el('output', { textContent: l.qty }),
@@ -180,28 +149,31 @@ function renderHits() {
   const q = $('sale-q').value.trim(), hits = q ? search([...products.values()], q).slice(0, 8) : [];
   $('hits').hidden = !q;
   $('hits').replaceChildren(...hits.map(p => el('li', {}, productItem(p, () => pick(p)))));
-  if (q && !hits.length) $('hits').append(el('li', {}, el('button', { className: 'item', textContent: `Cargar “${q}” como producto nuevo`, onclick: createFromSearch })));
+  if (q && !hits.length) $('hits').append(!isOwner() ? el('li', {}, el('p', { className: 'item', textContent: 'No está cargado. Pedile a un dueño que lo cargue.' })) : el('li', {}, el('button', { className: 'item', textContent: `Cargar “${q}” como producto nuevo`, onclick: createFromSearch })));
   $('cart-empty').hidden = cart.length > 0 || !!q;
 }
+const showProduct = p => toast(`${p.name}: ${money(p.price)}` + (products.get(p.id ?? p.pid)?.stock != null ? ` · Stock ${products.get(p.id ?? p.pid).stock}` : ''));
 function pick(p) { $('sale-q').value = ''; addToCart(p); }
 function createFromSearch() {
+  if (!isOwner()) return;
   const q = $('sale-q').value.trim(), isCode = /^\d{6,}$/.test(q);
   openEditor({ code: isCode ? normCode(q) : '', name: isCode ? '' : q, after: p => pick(p) });
 }
 function renderProducts() {
   const q = $('prod-q').value.trim();
   const list = (q ? search([...products.values()], q) : [...products.values()]).sort((a, b) => a.name.localeCompare(b.name, 'es'));
-  $('products').replaceChildren(...list.slice(0, shown).map(p => el('li', {}, productItem(p, () => openEditor({ product: p })))));
+  $('products').replaceChildren(...list.slice(0, shown).map(p => el('li', {}, productItem(p, () => isOwner() ? openEditor({ product: p }) : showProduct(p)))));
   $('more').hidden = list.length <= shown;
   $('products-empty').hidden = list.length > 0 || !ready;
   $('pe-title').textContent = q ? 'No hay resultados' : 'Todavía no hay productos';
-  $('pe-text').textContent = q ? 'Probá con otra palabra o con el código.' : 'Escaneá un código para cargarlo, tocá Nuevo o importá una lista.';
+  $('pe-text').textContent = q ? 'Probá con otra palabra o con el código.' : isOwner() ? 'Escaneá un código para cargarlo, tocá Nuevo o importá una lista.' : 'Un dueño tiene que cargarlos.';
   $('export').disabled = !products.size;
 }
 
 let period = read('period', 'todo'), salesShown = 50;
 const saleDate = at => new Date(at).toLocaleString('es-AR', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false });
 function renderSales() {
+  if (!isOwner()) return;
   const from = periodStart(period), list = [...sales.values()].filter(v => v.at >= from).sort((a, b) => b.at - a.at);
   const lines = list.flatMap(v => v.items), { gain, noCost } = profit(lines);
   $('g-title').textContent = { hoy: 'Ganancia de hoy', mes: 'Ganancia del mes', todo: 'Ganancia acumulada' }[period];
@@ -213,7 +185,7 @@ function renderSales() {
   $('sales').replaceChildren(...list.slice(0, salesShown).map(v => {
     const g = profit(v.items), n = units(v.items);
     const sub = `${n === 1 ? '1 producto' : n + ' productos'} · Ganancia ${g.noCost === n ? 'sin datos' : money(g.gain)}`;
-    return el('li', {}, itemButton(saleDate(v.at), sub, total(v.items), () => openSale(v)));
+    return el('li', {}, itemButton(saleDate(v.at) + (v.byName ? ` · ${v.byName}` : ''), sub, total(v.items), () => openSale(v)));
   }));
   $('sales-more').hidden = list.length <= salesShown;
   $('sales-empty').hidden = list.length > 0 || !ready;
@@ -225,31 +197,39 @@ let openedSale = null;
 function openSale(v) {
   openedSale = v;
   const g = profit(v.items);
-  $('d-title').textContent = 'Venta del ' + saleDate(v.at);
+  $('d-title').textContent = 'Venta del ' + saleDate(v.at) + (v.byName ? `, de ${v.byName}` : '');
   $('d-items').replaceChildren(...v.items.map(l => el('li', {}, el('span', { textContent: `${l.qty} × ${l.name}` }), el('b', { textContent: money(l.price * l.qty) }))));
   $('d-sum').textContent = `Total ${money(total(v.items))} · Ganancia ${money(g.gain)}` + (g.noCost ? ' (falta el costo de algún producto)' : '');
   $('detail').showModal();
 }
 $('d-close').onclick = () => $('detail').close();
-$('d-void').onclick = () => run(async () => {
+$('d-void').onclick = () => {
   const v = openedSale; $('detail').close();
-  if (warnStock(await commit([del('sales', v.id), ...stockOps(v.items, 1)]))) return;
-  toast('Venta anulada. Los productos volvieron al stock.', () => run(async () => { warnStock(await commit([put('sales', v), ...stockOps(v.items, -1)])); }));
-});
+  // Otro dueño pudo haberla anulado mientras estaba abierta.
+  if (!sales.has(v.id)) return toast('Esa venta ya estaba anulada');
+  send(voidOps(v, true));
+  toast('Venta anulada. Los productos volvieron al stock.', () => send(voidOps(v, false)));
+};
 
 function render() { renderSale(); renderProducts(); renderSales(); }
 
-const VIEWS = { venta: 'sale', productos: 'products', ventas: 'sales' };
-const view = () => Object.hasOwn(VIEWS, location.hash.slice(1)) ? location.hash.slice(1) : 'venta';
+const VIEWS = { venta: 'sale', productos: 'products', ventas: 'sales', cuenta: 'account' };
+const TABS = { venta: 'sale', productos: 'products', ventas: 'sales' };
+function view() {
+  const h = location.hash.slice(1);
+  if (!Object.hasOwn(VIEWS, h)) return 'venta';
+  return h === 'ventas' && !isOwner() ? 'cuenta' : h;
+}
 function route() {
-  for (const [h, id] of Object.entries(VIEWS)) {
-    $('view-' + id).hidden = h !== view();
-    if (h === view()) $('tab-' + id).setAttribute('aria-current', 'page'); else $('tab-' + id).removeAttribute('aria-current');
+  for (const [h, id] of Object.entries(VIEWS)) $('view-' + id).hidden = h !== view();
+  for (const [h, id] of Object.entries(TABS)) {
+    if (h === view() || (h === 'ventas' && view() === 'cuenta')) $('tab-' + id).setAttribute('aria-current', 'page'); else $('tab-' + id).removeAttribute('aria-current');
     $('tab-' + id).onclick = () => { location.hash = h; };
   }
   render();
 }
 addEventListener('hashchange', route);
+$('to-account').onclick = () => { location.hash = 'cuenta'; };
 
 let toastTimer, undo;
 function toast(text, onUndo) {
@@ -284,7 +264,7 @@ $('new').onclick = () => openEditor({});
 let editing = null; // { id, after }
 function openEditor({ product, code = '', name = '', after }) {
   if (!ready) return toast('Los productos todavía no cargaron');
-  editing = { id: product?.id ?? null, after };
+  editing = { id: product?.id ?? null, old: product, after };
   $('e-title').textContent = product ? 'Editar producto' : 'Nuevo producto';
   $('e-code').value = product?.code ?? code;
   $('e-name').value = product?.name ?? name;
@@ -304,9 +284,8 @@ function showGain() {
   $('e-gain').textContent = price && cost != null ? `Ganás ${money(price - cost)} por unidad` : 'Cargá el costo para calcular la ganancia.';
 }
 $('e-price').oninput = $('e-cost').oninput = showGain;
-$('e-form').onsubmit = async e => {
+$('e-form').onsubmit = e => {
   e.preventDefault();
-  if ($('e-save').disabled) return;
   const code = normCode($('e-code').value), name = $('e-name').value.trim(), price = parsePrice($('e-price').value);
   const fail = (t, f) => { $('e-err').textContent = t; $(f).focus(); };
   const dup = byCode(code);
@@ -318,22 +297,23 @@ $('e-form').onsubmit = async e => {
   let stock = parseStock($('e-stock').value); const entered = parseStock($('e-in').value);
   if (stock === undefined) return fail('El stock tiene que ser un número entero', 'e-stock');
   if (entered === undefined || entered < 0) return fail('Revisá la cantidad que entró', 'e-in');
-  if (entered) stock = (stock ?? 0) + entered;
-  const p = { id: editing.id ?? newId(), code, name, price, cost, stock }, after = editing.after;
-  $('e-save').disabled = true;
-  try { await commit([put('products', p)]); }
-  catch { return fail('No se pudo guardar. Probá de nuevo.', 'e-price'); }
-  finally { $('e-save').disabled = false; }
+  const { id, old, after } = editing;
+  // Si no se tocó el stock no se manda, y lo que entró se suma: así no se pisa una venta hecha recién en otro teléfono.
+  const same = old && stock === old.stock;
+  const change = !old ? (entered ? (stock ?? 0) + entered : stock) : same ? (entered ? Cloud.increment(entered) : undefined) : (stock ?? 0) + (entered ?? 0);
+  const p = { id: id ?? newId(), code, name, price, cost, stock: entered ? (stock ?? 0) + entered : stock };
+  send(productOps(p, old, old && !same && stock === null && !entered ? null : change));
+  products.set(p.id, p);
   $('editor').close(); syncCart(); render();
   if (after) after(p); else toast(`${name}: ${money(price)}`);
 };
 $('e-cancel').onclick = () => $('editor').close();
 $('editor').addEventListener('close', () => { editing = null; if ($('scanner').open) resumeScan(); });
-$('e-delete').onclick = async () => {
-  const p = products.get(editing.id); if (!p) return $('editor').close();
-  try { await commit([del('products', p.id)]); } catch { $('e-err').textContent = 'No se pudo borrar. Probá de nuevo.'; return; }
-  $('editor').close(); render();
-  toast('Se borró ' + p.name, async () => { try { await commit([put('products', p)]); render(); } catch { toast('No se pudo recuperar ' + p.name); } });
+$('e-delete').onclick = () => {
+  const p = products.get(editing.id); $('editor').close(); if (!p) return;
+  const mark = deleted => send([{ store: 'products', id: p.id, mode: 'update', data: { deleted } }]);
+  mark(true);
+  toast('Se borró ' + p.name, () => mark(false));
 };
 $('e-scan').onclick = () => openScanner(code => { $('e-code').value = code; $('scanner').close(); });
 
@@ -343,48 +323,79 @@ $('import-file').onchange = async e => {
   const f = e.target.files[0]; e.target.value = ''; if (!f) return;
   const buf = await f.arrayBuffer(); let text;
   try { text = new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch { text = new TextDecoder('windows-1252').decode(buf); }
-  if (/^\s*\{/.test(text)) return restore(text);
+  if (!navigator.onLine) return toast('Para importar hace falta internet');
+  if (/^\s*\{/.test(text)) return restoreFile(text);
   const { items, bad } = readList(text);
   if (!items.length) return toast('No encontré productos. Revisá que las columnas sean código, nombre y precio.');
   // Mismo código (o mismo nombre, si no tiene código) actualiza el producto que ya existe.
   const key = p => p.code ? 'c' + p.code : 'n' + fold(p.name), have = new Map([...products.values()].map(p => [key(p), p.id])), out = new Map();
-  for (const it of items) { const k = key(it), id = have.get(k) ?? newId(); have.set(k, id); out.set(id, { cost: null, stock: null, ...products.get(id), ...out.get(id), ...it, id }); }
-  $('import').disabled = true;
-  try {
-    const failed = await commit([...out.values()].map(p => put('products', p)), n => notice(`Importando ${n} de ${out.size}…`));
-    if (failed.length) throw failed;
-    toast(`${out.size} productos importados` + (bad.length ? `. Sin importar, filas: ${bad.slice(0, 8).join(', ')}${bad.length > 8 ? '…' : ''}` : ''));
-  } catch { toast('La importación se cortó. Podés repetirla: no se duplica nada.'); }
-  $('import').disabled = false; notice(''); syncCart(); render();
+  for (const it of items) { const k = key(it), id = have.get(k) ?? newId(); have.set(k, id); out.set(id, { ...out.get(id), ...it, id }); }
+  const ops = [...out.values()].flatMap(p => { const old = products.get(p.id); return productOps({ cost: old?.cost ?? null, ...p }, old, p.stock); });
+  if (await upload(ops, 'Importando')) toast(`${out.size} productos importados` + (bad.length ? `. Sin importar, filas: ${bad.slice(0, 8).join(', ')}${bad.length > 8 ? '…' : ''}` : ''));
 };
-async function restore(text) {
-  let d; try { d = JSON.parse(text); } catch { /* se avisa abajo */ }
-  if (d?.app !== 'precios' || !Array.isArray(d.products) || !Array.isArray(d.sales)) return toast('Ese archivo no es una copia de esta app.');
-  // Si acá ya hay un producto con el mismo código, se actualiza ese y las ventas apuntan a él.
+async function upload(ops, verb) {
+  $('import').disabled = $('restore').disabled = $('m-go').disabled = true;
+  try { notice(`${verb}…`); await Cloud.write(ops, n => notice(`${verb} ${n} de ${ops.length}…`)); return true; }
+  catch { toast('Se cortó antes de terminar. Podés repetirlo: no se duplica nada.'); return false; }
+  finally { $('import').disabled = $('restore').disabled = $('m-go').disabled = false; online(); }
+}
+// Carga una copia: { products, sales }. Si ya hay un producto con el mismo código, se actualiza ese y las ventas apuntan a él.
+async function restore(d) {
   const ids = new Map(), ops = [], okId = id => /^[\w-]{1,60}$/.test(id);
+  let np = 0, ns = 0;
   for (const r of d.products) {
     if (!r || !okId(r.id)) continue;
     const p = asProduct(r.id, r); p.id = byCode(p.code)?.id ?? r.id;
-    ids.set(r.id, p.id); ops.push(put('products', p));
+    ids.set(r.id, p.id); np++;
+    ops.push({ store: 'products', id: p.id, mode: 'set', data: { code: p.code, name: p.name, price: p.price, stock: p.stock, deleted: false } });
+    if (p.cost !== (raw.costs.get(p.id)?.cost ?? null)) ops.push({ store: 'costs', id: p.id, mode: 'merge', data: { cost: p.cost, hist: Cloud.append({ at: Date.now(), cost: p.cost }) } });
   }
-  for (const r of d.sales) if (r && okId(r.id)) {
-    const v = asSale(r.id, r); v.items.forEach(l => { l.pid = ids.get(l.pid) ?? l.pid; }); ops.push(put('sales', v));
+  for (const r of d.sales) {
+    if (!r || !okId(r.id)) continue;
+    const v = asSale(r.id, r); if (!v.items.length) continue;
+    ns++;
+    ops.push({ store: 'saleCosts', id: v.id, mode: 'set', data: { costs: v.items.map(l => l.cost) } },
+      { store: 'sales', id: v.id, mode: 'set', data: { at: v.at, by: v.by, byName: v.byName, voided: false, items: v.items.map(l => ({ pid: ids.get(l.pid) ?? l.pid, name: l.name, price: l.price, qty: l.qty })) } });
   }
-  if (!ops.length) return toast('La copia está vacía.');
-  await run(async () => {
-    const failed = await commit(ops, n => notice(`Recuperando ${n} de ${ops.length}…`)).finally(() => notice(''));
-    toast(failed.length ? 'La copia no se recuperó completa. Podés repetirla: no se duplica nada.' : `Copia recuperada. Productos: ${d.products.length}. Ventas: ${d.sales.length}.`);
+  if (!ops.length) { toast('La copia está vacía.'); return false; }
+  const ok = await upload(ops, 'Subiendo');
+  if (ok) toast(`Listo. Productos: ${np}. Ventas: ${ns}.`);
+  return ok;
+}
+function restoreFile(text) {
+  let d; try { d = JSON.parse(text); } catch { /* se avisa abajo */ }
+  if (d?.app !== 'precios' || !Array.isArray(d.products) || !Array.isArray(d.sales)) return toast('Ese archivo no es una copia de esta app.');
+  return restore(d);
+}
+// Datos de la versión anterior, que guardaba todo en el teléfono. Se copian a la base; los originales no se borran.
+function readOld() {
+  return new Promise(ok => {
+    const r = indexedDB.open('precios');
+    r.onupgradeneeded = () => r.transaction.abort();
+    r.onerror = e => { e.preventDefault(); ok(null); };
+    r.onsuccess = () => {
+      const t = r.result.transaction(['products', 'sales']), p = t.objectStore('products').getAll(), s = t.objectStore('sales').getAll();
+      t.oncomplete = () => { r.result.close(); ok({ products: p.result, sales: s.result }); };
+      t.onerror = () => ok(null);
+    };
   });
 }
+async function offerOld() {
+  if (!isOwner() || raw.products.size || read('migrated', false)) return;
+  const old = await readOld().catch(() => null);
+  if (!old?.products.length) return;
+  $('m-text').textContent = `Este teléfono tiene datos de antes (productos: ${old.products.length}, ventas: ${old.sales.length}). ¿Los subís a la base compartida?`;
+  $('migrate').hidden = false;
+  $('m-go').onclick = async () => {
+    if (!navigator.onLine) return toast('Para subirlos hace falta internet');
+    if (await restore(old)) { save('migrated', true); $('migrate').hidden = true; }
+  };
+}
+$('m-no').onclick = () => { $('migrate').hidden = true; };
 async function saveFile(name, ext, type, text) {
   const d = new Date(), pad = n => String(n).padStart(2, '0');
   const filename = `${name}-${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}.${ext}`;
   const file = new File([text], filename, { type });
-  if (window.claude?.use) {
-    const dl = await window.claude.use('downloads').catch(() => null);
-    if (!dl) return toast('Acá no se pueden guardar archivos');
-    return dl.save({ filename, data: file }).catch(() => toast('No se guardó el archivo'));
-  }
   // En el celular, el menú Compartir permite guardar en Archivos o mandarlo por WhatsApp o mail.
   if (matchMedia('(pointer: coarse)').matches && navigator.canShare?.({ files: [file] }))
     return navigator.share({ files: [file] }).catch(e => { if (e.name !== 'AbortError') toast('No se guardó el archivo'); });
@@ -480,6 +491,7 @@ function hit(code) {
 }
 function saleCode(code) {
   const p = byCode(code);
+  if (!p && !isOwner()) return say(`No está cargado: ${code}. Pedile a un dueño que lo cargue.`);
   if (p) { addToCart(p); const l = cart[0]; return say(`${p.name}, ${money(p.price)}${l.qty > 1 ? ` (van ${l.qty})` : ''}${p.stock != null && l.qty > p.stock ? `. Ojo: stock ${p.stock}` : ''}`); }
   paused = true; say('Código nuevo: ' + code);
   openEditor({ code, after: p => { addToCart(p); say(`${p.name}, ${money(p.price)}`); } });
@@ -487,12 +499,14 @@ function saleCode(code) {
 function productCode(code) {
   $('scanner').close();
   const p = byCode(code);
+  if (!isOwner()) return p ? showProduct(p) : toast('No está cargado: ' + code);
   openEditor(p ? { product: p } : { code });
 }
 $('scan').onclick = () => {
   if (!ready) return toast('Los productos todavía no cargaron');
-  if (view() === 'ventas') location.hash = 'venta';
-  openScanner(view() === 'productos' ? productCode : saleCode);
+  const inProducts = view() === 'productos';
+  if (!inProducts) location.hash = 'venta';
+  openScanner(inProducts ? productCode : saleCode);
 };
 $('scanner').addEventListener('close', () => {
   session++; paused = true;
@@ -526,22 +540,91 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && $('scanner').open && stream?.getVideoTracks()[0].readyState === 'ended') $('scanner').close();
 });
 
-// ---------- Inicio ----------
-// Si se publica una versión nueva con el formulario abierto, no se pierde lo escrito.
-const FIELDS = ['e-code', 'e-name', 'e-price', 'e-cost', 'e-stock', 'e-in'];
-window.claude?.hot?.snapshot?.(() => $('editor').open ? { draft: { id: editing?.id ?? null, v: FIELDS.map(f => $(f).value) } } : {});
-route();
-loadData();
-{
-  const start = d => {
-    if (!d?.draft?.v) return;
-    const t = setInterval(() => {
-      if (!ready) return;
-      clearInterval(t); openEditor({ product: products.get(d.draft.id) });
-      FIELDS.forEach((f, i) => { $(f).value = d.draft.v[i] ?? ''; }); showGain();
-    }, 200);
-  };
-  window.claude?.hot?.ready ? window.claude.hot.ready(start) : start(window.claude?.hot?.data);
+// ---------- Ingreso y equipo ----------
+const AUTH_ERR = {
+  'auth/invalid-credential': 'Usuario o contraseña incorrectos', 'auth/wrong-password': 'Usuario o contraseña incorrectos', 'auth/user-not-found': 'Usuario o contraseña incorrectos',
+  'auth/invalid-email': 'Revisá el usuario o email', 'auth/user-disabled': 'Ese usuario está dado de baja', 'auth/too-many-requests': 'Demasiados intentos. Esperá unos minutos.',
+  'auth/network-request-failed': 'No hay conexión', 'auth/email-already-in-use': 'Ese usuario ya existió. Elegí otro nombre de usuario.', 'auth/weak-password': 'La contraseña tiene que tener al menos 6 caracteres',
+  'auth/operation-not-allowed': 'Falta activar Correo electrónico/contraseña en Firebase', 'auth/configuration-not-found': 'Falta activar Authentication en Firebase'
+};
+const authErr = e => AUTH_ERR[e.code] ?? 'No se pudo. Probá de nuevo.';
+$('l-form').onsubmit = async e => {
+  e.preventDefault(); $('l-err').textContent = '';
+  if (!$('l-user').value.trim() || !$('l-pass').value) { $('l-err').textContent = 'Completá usuario y contraseña'; return; }
+  $('l-go').disabled = true; $('l-go').textContent = 'Entrando…';
+  try { await Cloud.login($('l-user').value, $('l-pass').value); $('l-pass').value = ''; }
+  catch (x) { $('l-err').textContent = authErr(x); $('l-go').disabled = false; $('l-go').textContent = 'Entrar'; }
+};
+$('l-reset').onclick = async () => {
+  const mail = $('l-user').value.trim();
+  if (!mail.includes('@')) { $('l-err').textContent = 'Los dueños: escriban su email arriba y toquen de nuevo. Los vendedores: pidan un usuario nuevo a un dueño.'; return; }
+  try { await Cloud.reset(mail); $('l-err').textContent = ''; toast('Si ese email tiene cuenta, le llega un mensaje para cambiar la contraseña. Mirá también en correo no deseado.'); }
+  catch (x) { $('l-err').textContent = authErr(x); }
+};
+$('logout').onclick = async () => {
+  if (cart.length) return toast('Hay una venta sin finalizar. Finalizala o vaciala antes de salir.');
+  $('logout').disabled = true;
+  if (!await Cloud.logout().catch(() => false)) { $('logout').disabled = false; toast('Hay cambios sin sincronizar. Conectate a internet antes de salir.'); }
+};
+const ROLE = { owner: 'Dueño', seller: 'Vendedor' };
+function renderTeam(team) {
+  $('team').replaceChildren(...team.sort((a, b) => a.role.localeCompare(b.role) || a.name.localeCompare(b.name, 'es')).map(u => {
+    const b = el('button', { className: 'plain' + (u.active ? ' bad' : ''), textContent: u.active ? 'Dar de baja' : 'Reactivar', hidden: u.uid === me.uid });
+    b.onclick = async () => {
+      if (u.active && b.textContent !== '¿Confirmar?') { b.textContent = '¿Confirmar?'; setTimeout(() => { b.textContent = 'Dar de baja'; }, 4000); return; }
+      try { await Cloud.setActive(u.uid, !u.active); toast(u.name + (u.active ? ' ya no puede entrar' : ' puede volver a entrar')); } catch { toast('No se pudo cambiar'); }
+    };
+    return el('li', {}, el('span', {}, u.name, el('small', { textContent: `${ROLE[u.role]} · ${u.login}${u.active ? '' : ' · De baja'}` })), b);
+  }));
 }
-if (!window.claude && 'serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+let newRole = 'seller';
+function showRole() {
+  const o = newRole === 'owner';
+  for (const b of $('u-role').children) b.ariaPressed = String(b.dataset.r === newRole);
+  $('u-pass-row').hidden = o; $('u-login-label').textContent = o ? 'Email' : 'Usuario';
+  $('u-login').inputMode = o ? 'email' : 'text';
+  $('u-hint').textContent = o ? 'Le llega un email para que elija su contraseña. Ve costos y ganancias y puede cambiar todo.' : 'Vende y ve precios y stock. Pasale el usuario y la contraseña en persona.';
+}
+$('u-role').onclick = e => { if (e.target.dataset.r) { newRole = e.target.dataset.r; showRole(); } };
+$('u-form').onsubmit = async e => {
+  e.preventDefault();
+  const name = $('u-name').value.trim(), login = $('u-login').value.trim(), pass = $('u-pass').value, o = newRole === 'owner';
+  const bad = !name ? 'Falta el nombre' : o && !/^\S+@\S+\.\S+$/.test(login) ? 'Escribí un email válido'
+    : !o && !/^[a-z0-9._-]{3,30}$/i.test(login) ? 'El usuario lleva entre 3 y 30 letras o números, sin espacios' : !o && pass.length < 6 ? 'La contraseña tiene que tener al menos 6 caracteres' : '';
+  $('u-err').textContent = bad; if (bad) return;
+  $('u-go').disabled = true;
+  try { await Cloud.addUser({ name, login, role: newRole, pass: o ? undefined : pass }); $('u-form').reset(); toast(o ? `Listo. ${name} tiene que revisar su email.` : `Listo. ${name} entra con el usuario ${login.toLowerCase()}.`); }
+  catch (x) { $('u-err').textContent = authErr(x); }
+  $('u-go').disabled = false;
+};
+
+// ---------- Inicio ----------
+function online() { notice(!ready ? 'Cargando datos…' : navigator.onLine ? '' : 'Sin internet. Podés seguir vendiendo: se sincroniza al volver la señal.'); }
+addEventListener('online', online); addEventListener('offline', online);
+Cloud.start({
+  out(msg) { $('login').hidden = false; $('app').hidden = true; $('l-err').textContent = msg; $('l-go').disabled = false; $('l-go').textContent = 'Entrar'; },
+  user(u) {
+    me = u;
+    document.body.classList.toggle('seller', !isOwner());
+    $('tab-sales-text').textContent = isOwner() ? 'Ventas' : 'Cuenta';
+    $('a-me').textContent = `${u.name} · ${ROLE[u.role]}`;
+    $('login').hidden = true; $('app').hidden = false;
+    showRole(); online(); route();
+  },
+  ready() {
+    ready = true;
+    dirty ??= new Set(); ['products', 'costs', 'sales', 'saleCosts'].forEach(x => dirty.add(x));
+    refresh(); online(); offerOld();
+  },
+  change: changed,
+  team: renderTeam,
+  error(e) { notice(e?.code === 'permission-denied' ? 'La base rechazó el acceso. Avisale a un dueño.' : 'Se cortó la conexión con la base. Cerrá y volvé a abrir la app.'); }
+});
+navigator.storage?.persist?.().catch(() => {});
+if ('serviceWorker' in navigator) {
+  const had = navigator.serviceWorker.controller;
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+  // Hay una versión nueva: se aplica sola si no se está en medio de algo.
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (had && !document.querySelector('dialog[open]') && !document.activeElement?.matches('input')) location.reload(); });
+}
 }

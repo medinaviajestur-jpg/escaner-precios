@@ -91,15 +91,12 @@
     if (period === 'mes') return new Date(now.getFullYear(), now.getMonth(), 1).getTime();
     return 0;
   }
-  // Productos con el stock movido: sign -1 al vender, +1 al anular. Los que no controlan stock no cambian.
-  function moveStock(products, lines, sign) {
-    const out = new Map();
-    for (const l of lines) {
-      const p = out.get(l.pid) ?? products.get(l.pid);
-      if (p && p.stock != null) out.set(p.id, { ...p, stock: p.stock + sign * l.qty });
-    }
-    return [...out.values()];
+  // Costo vigente en un momento, según el historial [{ at, cost }]. null si todavía no estaba cargado.
+  function costAt(hist, at) {
+    let best = null;
+    for (const h of hist ?? []) if (h.at <= at && (!best || h.at >= best.at)) best = h;
+    return best?.cost ?? null;
   }
-  root.Logic = { money, parsePrice, normCode, fold, search, parseCSV, readList, writeList, total, units, profit, periodStart, moveStock, parseStock };
+  root.Logic = { money, parsePrice, normCode, fold, search, parseCSV, readList, writeList, total, units, profit, periodStart, costAt, parseStock };
   if (typeof module !== 'undefined') module.exports = root.Logic;
 })(typeof self !== 'undefined' ? self : globalThis);

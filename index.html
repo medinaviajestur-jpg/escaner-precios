@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>Escáner de precios</title>
-<meta name="claude:search" content="App de celular para escanear códigos de barra, cargar productos con precio, costo y stock, sumar una compra y finalizar la venta. Descuenta el stock y muestra las ventas realizadas y la ganancia acumulada. Una caja registradora simple (punto de venta) con cartel de total amarillo.">
+<meta name="claude:search" content="App de celular para escanear códigos de barra, cargar productos con precio, costo y stock, sumar una compra y finalizar la venta. Descuenta el stock y muestra las ventas realizadas y la ganancia acumulada. Se entra con usuario y contraseña y varios teléfonos comparten la misma base. Una caja registradora simple (punto de venta) con cartel de total amarillo.">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="theme-color" content="#ffd21f">
 <link rel="manifest" href="manifest.webmanifest">
@@ -12,8 +12,21 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<div id="app">
+<main id="login" hidden>
+  <header class="tag"><h1>Escáner de precios</h1></header>
+  <form id="l-form">
+    <h2>Entrar</h2>
+    <label>Usuario o email<input id="l-user" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false"></label>
+    <label>Contraseña<input id="l-pass" type="password" autocomplete="current-password"></label>
+    <p id="l-err" role="alert"></p>
+    <button id="l-go" class="solid">Entrar</button>
+    <button id="l-reset" type="button" class="plain">Olvidé mi contraseña</button>
+  </form>
+</main>
+
+<div id="app" hidden>
   <p id="notice" role="status" hidden></p>
+  <div id="migrate" hidden><p id="m-text"></p><button id="m-go" class="solid">Subir</button><button id="m-no" class="plain">Ahora no</button></div>
 
   <main id="view-sale">
     <header class="tag">
@@ -29,12 +42,12 @@
   <div id="finish-bar" hidden><button id="finish" class="solid">Finalizar venta</button></div>
 
   <main id="view-products" hidden>
-    <header class="head"><h1>Productos</h1><button id="new" class="solid">Nuevo</button></header>
+    <header class="head"><h1>Productos</h1><button id="new" class="solid owner">Nuevo</button></header>
     <div class="find"><input id="prod-q" type="search" placeholder="Buscar por nombre o código" aria-label="Buscar en productos" autocomplete="off"></div>
     <ul id="products" class="list"></ul>
     <button id="more" class="line" hidden>Mostrar más</button>
     <div id="products-empty" class="empty"><h2 id="pe-title">Todavía no hay productos</h2><p id="pe-text">Escaneá un código para cargarlo, tocá Nuevo o importá una lista.</p></div>
-    <section class="data">
+    <section class="data owner">
       <button id="import" class="line">Importar</button><button id="export" class="line">Lista para Excel</button>
       <input id="import-file" type="file" accept=".csv,.txt,.json,text/csv,text/plain,application/json" hidden>
       <p>La lista es un archivo CSV con las columnas código, nombre, precio, costo y stock. Costo y stock son opcionales.</p>
@@ -43,7 +56,7 @@
 
   <main id="view-sales" hidden>
     <header class="tag">
-      <h1 id="g-title">Ganancia acumulada</h1>
+      <div class="tag-row"><h1 id="g-title">Ganancia acumulada</h1><button id="to-account" class="plain">Cuenta y equipo</button></div>
       <output id="gain">$ 0</output>
       <p id="g-sub"></p>
       <div id="periods" role="group" aria-label="Período"><button data-p="hoy">Hoy</button><button data-p="mes">Este mes</button><button data-p="todo">Todo</button></div>
@@ -52,9 +65,28 @@
     <ul id="sales" class="list"></ul>
     <button id="sales-more" class="line" hidden>Mostrar más</button>
     <div id="sales-empty" class="empty"><h2>No hay ventas en este período</h2><p>Cuando toques Finalizar venta en la caja, la venta aparece acá y se descuenta del stock.</p></div>
-    <section class="data">
+  </main>
+
+  <main id="view-account" hidden>
+    <header class="head"><h1>Cuenta</h1><button id="logout" class="line">Salir</button></header>
+    <p id="a-me"></p>
+    <section class="owner">
+      <h2>Equipo</h2>
+      <ul id="team" class="list"></ul>
+      <form id="u-form" autocomplete="off">
+        <h2>Agregar persona</h2>
+        <div id="u-role" role="group" aria-label="Perfil"><button type="button" data-r="seller" aria-pressed="true">Vendedor</button><button type="button" data-r="owner" aria-pressed="false">Dueño</button></div>
+        <label>Nombre<input id="u-name" autocomplete="off"></label>
+        <label><span id="u-login-label">Usuario</span><input id="u-login" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"></label>
+        <label id="u-pass-row">Contraseña<input id="u-pass" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="Mínimo 6 caracteres"></label>
+        <p id="u-hint"></p>
+        <p id="u-err" role="alert"></p>
+        <button id="u-go" class="solid">Agregar</button>
+      </form>
+    </section>
+    <section class="data owner">
       <button id="backup" class="line">Guardar copia de todo</button><button id="restore" class="line">Recuperar copia</button>
-      <p>La copia incluye productos, stock y ventas. Guardala fuera del teléfono: si borrás la app, se borran sus datos.</p>
+      <p>La copia incluye productos, costos, stock y ventas. Sirve de respaldo por si alguien borra o cambia algo por error.</p>
     </section>
   </main>
 
@@ -62,7 +94,7 @@
     <button id="tab-sale" aria-current="page"><svg viewBox="0 0 24 24"><path d="M5 3h14v18l-3.5-2-3.5 2-3.5-2L5 21zM9 8h6M9 12h6"/></svg>Caja</button>
     <button id="scan"><svg viewBox="0 0 24 24"><path d="M3 8V4h4M17 4h4v4M21 16v4h-4M7 20H3v-4M7 8v8M10.5 8v8M13.5 8v8M17 8v8"/></svg>Escanear</button>
     <button id="tab-products"><svg viewBox="0 0 24 24"><path d="M3 4h8l10 10-7 7L4 11zM8 8.5v.01"/></svg>Productos</button>
-    <button id="tab-sales"><svg viewBox="0 0 24 24"><path d="M4 20V4M4 20h17M9 16v-4M14 16V8M19 16V5"/></svg>Ventas</button>
+    <button id="tab-sales"><svg viewBox="0 0 24 24"><path d="M4 20V4M4 20h17M9 16v-4M14 16V8M19 16V5"/></svg><span id="tab-sales-text">Ventas</span></button>
   </nav>
 </div>
 
@@ -105,6 +137,9 @@
 <div id="toast" role="status" popover="manual"><span id="toast-text"></span><button id="toast-undo">Deshacer</button></div>
 
 <script src="vendor/zxing.js" defer></script>
+<script src="vendor/firebase.js" defer></script>
+<script src="config.js" defer></script>
+<script src="cloud.js" defer></script>
 <script src="logic.js" defer></script>
 <script src="app.js" defer></script>
 </body>
